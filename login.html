@@ -46,8 +46,12 @@
 <script>
   // If already logged in, skip the form and go straight to the dashboard.
   (async () => {
-    const user = await getCurrentUser();
-    if (user) window.location.href = 'dashboard.html';
+    try {
+      const user = await getCurrentUser();
+      if (user) window.location.href = 'dashboard.html';
+    } catch (err) {
+      console.error('Startup check failed:', err);
+    }
   })();
 
   function showAlert(message, type) {
@@ -56,6 +60,18 @@
     el.className = 'auth-alert auth-alert-' + type;
     el.style.display = 'block';
   }
+
+  // Same last-resort safety net as signup.html — see the comment there.
+  function resetLoginButtonOnUnexpectedError() {
+    const submitBtn = document.getElementById('loginSubmit');
+    if (submitBtn && submitBtn.disabled) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Log in';
+      showAlert('Something unexpected went wrong. Please try again.', 'error');
+    }
+  }
+  window.addEventListener('error', resetLoginButtonOnUnexpectedError);
+  window.addEventListener('unhandledrejection', resetLoginButtonOnUnexpectedError);
 
   document.getElementById('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -66,7 +82,18 @@
     const email = document.getElementById('liEmail').value.trim();
     const password = document.getElementById('liPassword').value;
 
-    const { user, error } = await signInClient({ email, password });
+    let result;
+    try {
+      result = await signInClient({ email, password });
+    } catch (err) {
+      console.error('Login failed:', err);
+      showAlert(err.message || 'Could not log in. Please try again.', 'error');
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Log in';
+      return;
+    }
+
+    const { user, error } = result;
 
     if (error) {
       showAlert(error.message || 'Could not log in. Check your details and try again.', 'error');

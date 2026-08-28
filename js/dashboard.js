@@ -229,6 +229,7 @@ async function showEnrollPanel(planId) {
   dcDateValueEl.textContent = 'Select a date';
   dcDateValueEl.classList.add('is-placeholder');
   renderDeepCleanCalendar();
+  loadDeepCleanMonthAvailability(deepCleanCalendarViewDate);
 
   const dcTimeWrap = document.getElementById('enDeepCleanTimeCustom');
   populateCustomSelectList(dcTimeWrap, []);
@@ -335,6 +336,25 @@ async function loadDeepCleanAvailability(dateStr) {
   return data;
 }
 
+// Same month-wide pre-fetch as loadMonthAvailability() in the visit
+// modal — shows fully-booked dates as disabled before any click.
+async function loadDeepCleanMonthAvailability(viewDate) {
+  const year = viewDate.getFullYear();
+  const month = viewDate.getMonth();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const earliestSelectable = new Date(); earliestSelectable.setHours(0, 0, 0, 0);
+  earliestSelectable.setDate(earliestSelectable.getDate() + 1);
+
+  const dateStrs = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    const cellDate = new Date(year, month, d);
+    if (cellDate >= earliestSelectable) dateStrs.push(toLocalDateStr(cellDate));
+  }
+
+  await Promise.all(dateStrs.map(loadDeepCleanAvailability));
+  renderDeepCleanCalendar();
+}
+
 function toggleDeepCleanDatePicker() {
   const field = document.getElementById('enDeepCleanDateField');
   const trigger = document.getElementById('enDeepCleanDateTrigger');
@@ -419,7 +439,12 @@ async function selectDeepCleanDate(date, btnEl) {
   dateValueEl.classList.remove('is-placeholder');
 
   closeDeepCleanDatePicker();
-  renderDeepCleanTimeSlots(availability.available_maintenance_times || []);
+  // The membership's first wash is always a Deep Clean, which uses the
+  // 7 AM-3 PM guest-service window (available_service_times) — the
+  // same window book_membership() enforces server-side — not the
+  // 7 AM-7 PM/4-hour available_maintenance_times window used for
+  // regular maintenance visits (see renderVisitTimeSlots below).
+  renderDeepCleanTimeSlots(availability.available_service_times || []);
 }
 
 function renderDeepCleanTimeSlots(availableTimes) {
@@ -625,7 +650,6 @@ async function openVisitModal(subscriptionId) {
   const dateValueEl = document.getElementById('visitDateValueText');
   dateValueEl.textContent = 'Select a date';
   dateValueEl.classList.add('is-placeholder');
-  renderVisitCalendar();
 
   // Reset the time dropdown's visible state
   const timeWrap = document.getElementById('visitTimeCustom');
@@ -634,12 +658,14 @@ async function openVisitModal(subscriptionId) {
   timeValueEl.classList.add('is-placeholder');
   timeWrap.querySelectorAll('li').forEach(li => li.setAttribute('aria-selected', 'false'));
 
-  // Clear any stale per-date cache and render the calendar. Individual
-  // dates are checked for availability on demand as the customer
-  // navigates the calendar (see loadDateAvailability()), not all at once.
+  // Clear any stale per-date cache and render the calendar immediately,
+  // then pre-fetch the whole visible month's availability in parallel
+  // so fully-booked dates appear disabled before any click, not only
+  // after one.
   fullyUnavailableDates = new Set();
   dateAvailabilityCache = {};
   renderVisitCalendar();
+  loadMonthAvailability(visitCalendarViewDate);
 }
 
 // Loads slot-level availability for one date via the get_booking_availability
@@ -661,6 +687,28 @@ async function loadDateAvailability(dateStr) {
   dateAvailabilityCache[dateStr] = data;
   if (data.fully_unavailable) fullyUnavailableDates.add(dateStr);
   return data;
+}
+
+// Pre-fetches availability for every future day in the currently
+// visible month, in parallel, so fully-booked dates show as disabled
+// on the calendar BEFORE the customer clicks anything — not only
+// after. Re-uses loadDateAvailability()'s per-date cache, so a date
+// checked here isn't re-fetched when the customer later clicks it.
+async function loadMonthAvailability(viewDate) {
+  const year = viewDate.getFullYear();
+  const month = viewDate.getMonth();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const earliestSelectable = new Date(); earliestSelectable.setHours(0, 0, 0, 0);
+  earliestSelectable.setDate(earliestSelectable.getDate() + 1);
+
+  const dateStrs = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    const cellDate = new Date(year, month, d);
+    if (cellDate >= earliestSelectable) dateStrs.push(toLocalDateStr(cellDate));
+  }
+
+  await Promise.all(dateStrs.map(loadDateAvailability));
+  renderVisitCalendar();
 }
 
 // Shows/hides a small inline notice in the visit modal when availability
@@ -817,11 +865,13 @@ document.addEventListener('DOMContentLoaded', () => {
     e.stopPropagation();
     visitCalendarViewDate.setMonth(visitCalendarViewDate.getMonth() - 1);
     renderVisitCalendar();
+    loadMonthAvailability(visitCalendarViewDate);
   });
   document.getElementById('visitDateNext').addEventListener('click', (e) => {
     e.stopPropagation();
     visitCalendarViewDate.setMonth(visitCalendarViewDate.getMonth() + 1);
     renderVisitCalendar();
+    loadMonthAvailability(visitCalendarViewDate);
   });
 
   // Deep Clean date field (enrollment panel) — same wiring pattern as
@@ -844,6 +894,7 @@ document.addEventListener('DOMContentLoaded', () => {
       e.stopPropagation();
       deepCleanCalendarViewDate.setMonth(deepCleanCalendarViewDate.getMonth() - 1);
       renderDeepCleanCalendar();
+      loadDeepCleanMonthAvailability(deepCleanCalendarViewDate);
     });
   }
   const dcNext = document.getElementById('enDeepCleanDateNext');
@@ -852,6 +903,7 @@ document.addEventListener('DOMContentLoaded', () => {
       e.stopPropagation();
       deepCleanCalendarViewDate.setMonth(deepCleanCalendarViewDate.getMonth() + 1);
       renderDeepCleanCalendar();
+      loadDeepCleanMonthAvailability(deepCleanCalendarViewDate);
     });
   }
 

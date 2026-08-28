@@ -20,13 +20,22 @@ let selectedDate = null;
 let selectedTime = null;
 let calendarViewDate = new Date();
 
-// Guest/one-time service booking window is 7:00 AM - 3:00 PM — a
-// shorter, separate window from the 7 AM-7 PM maintenance window (see
-// js/dashboard.js). This is the STATIC fallback list rendered before
-// any date is picked; once a date is selected, renderGuestTimeSlots()
-// replaces it with the live available_service_times from
-// get_booking_availability so an already-taken time isn't offered.
-const TIME_SLOTS = ['7:00 AM','8:00 AM','9:00 AM','10:00 AM','11:00 AM','12:00 PM','1:00 PM','2:00 PM','3:00 PM'];
+// Two different STATIC fallback lists, shown before any date is picked
+// (or if a live availability check fails). Once a date is selected,
+// renderGuestTimeSlots() replaces whichever one applies with the live
+// list from get_booking_availability so an already-taken time isn't
+// offered — see selectDate()/isDeepCleanService().
+//
+// Deep Clean: 7:00 AM - 3:00 PM (it's a whole-day service; the start
+// time just needs to fit before close-of-day service hours).
+const DEEP_CLEAN_TIME_SLOTS = ['7:00 AM','8:00 AM','9:00 AM','10:00 AM','11:00 AM','12:00 PM','1:00 PM','2:00 PM','3:00 PM'];
+// Maintenance Wash (either variant): 7:00 AM - 7:00 PM, same 4-hour-
+// interval window as a membership maintenance visit — a wash only
+// takes 4 hours, so it can share the day with other bookings.
+const MAINTENANCE_WASH_TIME_SLOTS = ['7:00 AM','8:00 AM','9:00 AM','10:00 AM','11:00 AM','12:00 PM','1:00 PM','2:00 PM','3:00 PM','4:00 PM','5:00 PM','6:00 PM','7:00 PM'];
+// Kept for any other code path that still references the old name —
+// defaults to the Deep Clean window (the original TIME_SLOTS value).
+const TIME_SLOTS = DEEP_CLEAN_TIME_SLOTS;
 
 // Dates (YYYY-MM-DD, local) known to be fully unavailable, from the
 // get_booking_availability RPC — either a confirmed one-time service or
@@ -52,6 +61,28 @@ async function checkGuestDateAvailability(dateStr) {
   }
 }
 
+// Pre-fetches availability for every future day in the currently
+// visible month, in parallel, so fully-booked dates show as disabled
+// on the calendar BEFORE the customer clicks anything — not only
+// after a click. Re-uses checkGuestDateAvailability()'s per-date
+// cache, so a date checked here isn't re-fetched when clicked later.
+async function loadGuestMonthAvailability(viewDate) {
+  const year = viewDate.getFullYear();
+  const month = viewDate.getMonth();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const earliestSelectable = new Date(); earliestSelectable.setHours(0, 0, 0, 0);
+  earliestSelectable.setDate(earliestSelectable.getDate() + 1);
+
+  const dateStrs = [];
+  for (let d = 1; d <= daysInMonth; d++) {
+    const cellDate = new Date(year, month, d);
+    if (cellDate >= earliestSelectable) dateStrs.push(toLocalDateStr(cellDate));
+  }
+
+  await Promise.all(dateStrs.map(checkGuestDateAvailability));
+  renderCalendar();
+}
+
 function goToStep(step) {
   currentStep = step;
 
@@ -68,7 +99,20 @@ function goToStep(step) {
   document.getElementById('modalNext').style.display = step === TOTAL_STEPS ? 'none' : 'inline-flex';
   document.getElementById('modalConfirm').style.display = step === TOTAL_STEPS ? 'inline-flex' : 'none';
 
-  if (step === 3) renderCalendar();
+  if (step === 3) {
+    renderCalendar();
+    loadGuestMonthAvailability(calendarViewDate);
+    // If a date was already picked (e.g. the customer went back and
+    // changed the service between Deep Clean and Maintenance Wash),
+    // re-check that date's availability under the NEW service's
+    // window/rules rather than leaving the previous service's time
+    // list showing.
+    if (selectedDate) {
+      const dateStr = toLocalDateStr(selectedDate);
+      delete guestAvailabilityCache[dateStr];
+      selectDate(selectedDate, null);
+    }
+  }
   if (step === 4) renderReview();
 
   document.getElementById('bookTitle').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -167,17 +211,33 @@ async function selectDate(date, btnEl) {
   if (btnEl) btnEl.classList.add('date-cell-selected');
   document.getElementById('datePicker').classList.remove('field-error');
 
-  // Refresh the time grid to only the guest-service times (7 AM-3 PM
-  // window) actually still open for this date, per
-  // get_booking_availability's available_service_times.
-  renderGuestTimeSlots(availability && availability.available_service_times ? availability.available_service_times : TIME_SLOTS);
+  // Deep Clean uses the 7 AM-3 PM guest-service window
+  // (available_service_times); Maintenance Wash uses the same 7 AM-7 PM
+  // 4-hour-slot window as a membership visit (available_maintenance_times)
+  // — see isDeepCleanService() below.
+  const fallback = isDeepCleanService() ? DEEP_CLEAN_TIME_SLOTS : MAINTENANCE_WASH_TIME_SLOTS;
+  const times = availability
+    ? (isDeepCleanService() ? availability.available_service_times : availability.available_maintenance_times)
+    : fallback;
+  renderGuestTimeSlots(times || []);
+}
+
+// Mirrors the database's public.is_deep_clean_service(): true only for
+// the 'Deep Clean' service, false for either Maintenance Wash variant
+// (or anything else). Reads the currently selected service from the
+// form — by the time the date/time step is reached, the service is
+// already chosen in an earlier step.
+function isDeepCleanService() {
+  const service = document.getElementById('mService').value || '';
+  return service.trim().toLowerCase().startsWith('deep clean');
 }
 
 // Rebuilds the guest-service time-slot buttons to the times the
-// selected date actually has open. Falls back to the static 7 AM-3 PM
-// TIME_SLOTS list if availability data isn't available for some reason
-// (e.g. an offline check) — book_one_time_service() still re-validates
-// the exact time server-side regardless of what's shown here.
+// selected date actually has open, for whichever window applies to
+// the selected service (see isDeepCleanService() above). Falls back to
+// the static TIME_SLOTS list if availability data isn't available for
+// some reason (e.g. an offline check) — book_one_time_service() still
+// re-validates the exact time server-side regardless of what's shown here.
 function renderGuestTimeSlots(times) {
   const timeGrid = document.getElementById('timeSlotGrid');
   if (!timeGrid) return;
@@ -309,10 +369,12 @@ document.addEventListener('DOMContentLoaded', () => {
   if (prevBtn) prevBtn.addEventListener('click', () => {
     calendarViewDate.setMonth(calendarViewDate.getMonth() - 1);
     renderCalendar();
+    loadGuestMonthAvailability(calendarViewDate);
   });
   if (nextBtn) nextBtn.addEventListener('click', () => {
     calendarViewDate.setMonth(calendarViewDate.getMonth() + 1);
     renderCalendar();
+    loadGuestMonthAvailability(calendarViewDate);
   });
 
   // Time slots
